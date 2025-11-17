@@ -1,0 +1,33 @@
+# Sample CV for testing
+
+John Doe
+Software Engineer
+john.doe@email.com | +1-234-567-8900
+
+## Summary
+Experienced software engineer with 5+ years developing web applications using Python, JavaScript, and modern frameworks.
+
+## Skills
+- Python, JavaScript, TypeScript
+- React, Node.js, Django, Flask
+- PostgreSQL, MongoDB, Redis
+- AWS, Docker, Kubernetes
+- Git, CI/CD, Agile
+
+## Experience
+
+### Senior Software Engineer | Tech Corp
+2020 - Present
+- Developed microservices architecture using Python and Docker
+- Led team of 4 engineers
+- Improved system performance by 40%
+
+### Software Engineer | StartupXYZ
+2018 - 2020
+- Built REST APIs with Django and PostgreSQL
+- Implemented CI/CD pipelines
+- Collaborated with cross-functional teams
+
+## Education
+Bachelor of Science in Computer Science
+University of Technology, 2018

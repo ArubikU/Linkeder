@@ -1,0 +1,65 @@
+app:
+  name: "Linkeder"
+  version: "1.0.0"
+  debug: false
+
+linkedin:
+  scraping:
+    max_retries: 3
+    retry_delay: 2
+    timeout: 30
+    page_load_wait: 2
+  
+  search:
+    max_results_per_query: 100
+    location_radius_km: 50
+
+cv_optimizer:
+  similarity_threshold: 0.7
+  max_suggestions: 10
+  cv_versions:
+    - "technical"
+    - "data_science"
+    - "software_engineering"
+    - "business"
+    - "ai_ml"
+
+opportunities:
+  recommendation_limit: 20
+  similarity_threshold: 0.75
+  auto_discover: true
+  discovery_interval_hours: 24
+
+contacts:
+  target_roles:
+    - "Recruiter"
+    - "HR Partner"
+    - "Talent Acquisition"
+    - "Hiring Manager"
+    - "Technical Recruiter"
+  max_contacts_per_company: 5
+
+dashboard:
+  refresh_interval_seconds: 300
+  charts:
+    - "applications_timeline"
+    - "top_companies"
+    - "skill_gaps"
+    - "match_scores"
+    - "response_predictions"
+
+assistant:
+  max_length: 512
+  temperature: 0.7
+  conversation_history_limit: 10
+
+database:
+  pool_size: 5
+  max_overflow: 10
+  echo: false
+
+logging:
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  date_format: "%Y-%m-%d %H:%M:%S"
+  backup_count: 5
+  max_bytes: 10485760  # 10MB
