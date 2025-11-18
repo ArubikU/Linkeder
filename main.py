@@ -43,6 +43,70 @@ def sync():
 
 
 @cli.command()
+@click.option('--profile-url', default=None, help='Your LinkedIn profile URL (e.g., https://www.linkedin.com/in/your-name/)')
+def analyze_profile(profile_url):
+    """Analyze your LinkedIn profile to extract context for better job matching
+    
+    This command will:
+    - Extract your profile information (headline, about, experience)
+    - Gather your skills
+    - Analyze your recent posts
+    - Save all this context to improve AI-powered job recommendations
+    
+    The extracted context helps the AI understand your background better
+    and find more relevant opportunities.
+    
+    If the automatic detection doesn't work, provide your profile URL:
+    python main.py analyze-profile --profile-url https://www.linkedin.com/in/your-name/
+    """
+    click.echo("🔍 Analyzing your LinkedIn profile...")
+    
+    if profile_url:
+        click.echo(f"📍 Using profile URL: {profile_url}")
+    
+    try:
+        from linkeder.ingestion.linkedin_client import LinkedInClient
+        from linkeder.core.data_store import data_store
+        import json
+        
+        async def fetch_profile():
+            client = LinkedInClient()
+            async with client:
+                await client.login()
+                profile_data = await client.get_user_profile_context(profile_url=profile_url)
+                return profile_data
+        
+        profile_data = asyncio.run(fetch_profile())
+        
+        if profile_data.get('name'):
+            click.echo(f"\n👤 Perfil: {profile_data['name']}")
+            click.echo(f"📋 Headline: {profile_data.get('headline', 'N/A')[:80]}")
+            click.echo(f"📝 About: {len(profile_data.get('about', ''))} caracteres")
+            click.echo(f"💼 Experiencias: {len(profile_data.get('experience', []))}")
+            click.echo(f"🎯 Skills: {len(profile_data.get('skills', []))}")
+            if profile_data.get('skills'):
+                click.echo(f"   Top skills: {', '.join(profile_data['skills'][:5])}")
+            click.echo(f"📱 Posts recientes: {len(profile_data.get('recent_posts', []))}")
+            
+            # Guardar contexto en archivo
+            profile_path = Path('./data/profile_context.json')
+            with open(profile_path, 'w', encoding='utf-8') as f:
+                json.dump(profile_data, f, indent=2, ensure_ascii=False)
+            
+            click.echo(f"\n✅ Contexto del perfil guardado en {profile_path}")
+            click.echo("\n💡 Este contexto será usado por la IA para:")
+            click.echo("   - Generar mejores keywords de búsqueda")
+            click.echo("   - Calcular matches más precisos")
+            click.echo("   - Entender mejor tus preferencias profesionales")
+        else:
+            click.echo("⚠️  No se pudo extraer información del perfil")
+            
+    except Exception as e:
+        click.echo(f"❌ Error: {e}", err=True)
+        logger.error(f"Profile analysis failed: {e}", exc_info=True)
+
+
+@cli.command()
 @click.option('--cv-path', default=None, help='Path to CV PDF file')
 def analyze_cv(cv_path):
     """Analyze CV against all job applications"""
@@ -92,16 +156,87 @@ def generate_cv(profile_type):
 
 
 @cli.command()
-def discover():
-    """Discover new job opportunities"""
-    click.echo("🔍 Discovering new opportunities...")
+@click.option('--gui', is_flag=True, default=True, help='Use graphical interface (default)')
+@click.option('--keywords', default=None, help='Search keywords (CLI mode only)')
+@click.option('--location', default='Peru', help='Job location (CLI mode only)')
+@click.option('--ignore-saved', is_flag=True, default=False, help='Ignore saved progress and start from beginning')
+@click.option('--limit', default=100, help='Maximum number of jobs per keyword (default: 100)')
+@click.option('--enable-posts', is_flag=True, default=False, help='Enable searching in LinkedIn posts (slower, uses AI)')
+def discover(gui, keywords, location, ignore_saved, limit, enable_posts):
+    """Discover new job opportunities with AI-powered search
     
-    try:
-        finder = OpportunityFinder()
-        count = asyncio.run(finder.discover_similar_opportunities())
-        click.echo(f"✅ Discovered {count} new opportunities")
-    except Exception as e:
-        click.echo(f"❌ Error: {e}", err=True)
+    Opens an interactive GUI where you can:
+    - Enter keywords and custom preferences
+    - Configure search filters (experience level, job type, modalities)
+    - Set date ranges for job postings
+    - Enable AI-powered analysis using your CV
+    - Search in posts/publications in addition to formal job listings
+    
+    The AI will analyze your CV and combine it with your preferences to find
+    the best matching opportunities.
+    """
+    if gui:
+        click.echo("🚀 Opening AI-Powered Discovery Interface...")
+        
+        try:
+            from linkeder.opportunities import OpportunityFinder
+            from linkeder.opportunities.discovery_ui import DiscoveryUI
+            
+            finder = OpportunityFinder()
+            
+            # Función callback para manejar la búsqueda desde la UI
+            async def search_callback(params):
+                """Ejecutar búsqueda con los parámetros de la UI"""
+                # Override search_posts con el flag de CLI si está presente
+                if enable_posts:
+                    params['search_posts'] = True
+                
+                click.echo(f"🔍 Iniciando búsqueda con IA...")
+                click.echo(f"   Keywords: {params.get('keywords', 'N/A')}")
+                click.echo(f"   Ubicación: {params.get('location', 'N/A')}")
+                click.echo(f"   IA habilitada: {params.get('use_ai', False)}")
+                click.echo(f"   Buscar en posts: {params.get('search_posts', False)}")
+                click.echo(f"   Límite por keyword: {limit}")
+                
+                # Agregar configuraciones adicionales
+                params['ignore_saved'] = ignore_saved
+                params['limit_per_keyword'] = limit
+                
+                results = await finder.discover_opportunities_with_ai(params)
+                
+                click.echo(f"✅ Búsqueda completada: {results.get('total', 0)} oportunidades")
+                return results
+            
+            # Iniciar UI
+            ui = DiscoveryUI(search_callback)
+            ui.run()
+            
+        except Exception as e:
+            click.echo(f"❌ Error: {e}", err=True)
+            logger.error(f"Discovery UI failed: {e}", exc_info=True)
+    else:
+        # Modo CLI clásico (sin UI)
+        click.echo("🔍 Discovering new opportunities (CLI mode)...")
+        
+        if not keywords:
+            click.echo("❌ --keywords required in CLI mode", err=True)
+            return
+        
+        try:
+            finder = OpportunityFinder()
+            params = {
+                'keywords': keywords,
+                'location': location,
+                'preferences': '',
+                'use_ai': False,  # CLI mode no usa IA por defecto
+                'search_posts': enable_posts,  # Solo si se pasa --enable-posts
+                'ignore_saved': ignore_saved,
+                'limit_per_keyword': limit
+            }
+            count = asyncio.run(finder.discover_opportunities_with_ai(params))
+            click.echo(f"✅ Discovered {count.get('total', 0)} new opportunities")
+        except Exception as e:
+            click.echo(f"❌ Error: {e}", err=True)
 
 
 @cli.command()

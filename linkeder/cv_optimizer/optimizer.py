@@ -3,11 +3,24 @@ CV optimization and analysis module
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cohere
 from PyPDF2 import PdfReader
+try:
+    import fitz  # PyMuPDF para edición de PDFs
+    PYMUPDF_AVAILABLE = True
+except ImportError:
+    PYMUPDF_AVAILABLE = False
+    
+try:
+    from docx import Document  # python-docx para edición de Word
+    DOCX_AVAILABLE = True
+except ImportError:
+    DOCX_AVAILABLE = False
+    
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -40,21 +53,24 @@ class CVOptimizer:
     
     def load_cv(self, cv_path: Optional[str] = None) -> str:
         """
-        Load CV from PDF file
+        Load CV from PDF or Word file
         
         Args:
-            cv_path: Path to CV PDF file
+            cv_path: Path to CV file (PDF or DOCX)
             
         Returns:
             Extracted text from CV
         """
         path = cv_path or self.cv_path
+        file_ext = Path(path).suffix.lower()
         
         try:
-            reader = PdfReader(path)
-            text = ""
-            for page in reader.pages:
-                text += page.extract_text() + "\n"
+            if file_ext == '.docx':
+                text = self._load_docx(path)
+            elif file_ext == '.pdf':
+                text = self._load_pdf(path)
+            else:
+                raise ValueError(f"Unsupported file format: {file_ext}. Use .pdf or .docx")
             
             self.cv_text = text.strip()
             logger.info(f"Loaded CV from {path} ({len(self.cv_text)} characters)")
@@ -63,6 +79,23 @@ class CVOptimizer:
         except Exception as e:
             logger.error(f"Failed to load CV: {e}")
             raise
+    
+    def _load_pdf(self, path: str) -> str:
+        """Load text from PDF file"""
+        reader = PdfReader(path)
+        text = ""
+        for page in reader.pages:
+            text += page.extract_text() + "\n"
+        return text
+    
+    def _load_docx(self, path: str) -> str:
+        """Load text from Word document"""
+        if not DOCX_AVAILABLE:
+            raise RuntimeError("python-docx not installed. Install with: pip install python-docx")
+        
+        doc = Document(path)
+        text = "\n".join([paragraph.text for paragraph in doc.paragraphs])
+        return text
     
     def analyze_job_match(self, job_description: str) -> Dict:
         """
@@ -322,3 +355,294 @@ Optimized CV for {profile_type}:
             
         finally:
             session.close()
+    
+    def replace_text_in_pdf(
+        self,
+        replacements: Dict[str, str],
+        output_path: Optional[str] = None
+    ) -> str:
+        """
+        Reemplazar texto en PDF sin reescribirlo completamente
+        
+        Args:
+            replacements: Diccionario con {texto_original: texto_nuevo}
+            output_path: Ruta del PDF de salida
+            
+        Returns:
+            Ruta del PDF modificado
+            
+        Example:
+            optimizer.replace_text_in_pdf({
+                "Software Developer": "Senior Backend Engineer",
+                "Python": "Python, Go, Rust"
+            })
+        """
+        if not PYMUPDF_AVAILABLE:
+            raise RuntimeError("PyMuPDF not installed. Install with: pip install PyMuPDF")
+        
+        input_path = self.cv_path
+        if not output_path:
+            # Generar nombre automático
+            base = Path(input_path)
+            output_path = str(base.parent / f"{base.stem}_modified{base.suffix}")
+        
+        logger.info(f"Replacing text in PDF: {input_path}")
+        logger.info(f"Number of replacements: {len(replacements)}")
+        
+        # Abrir el PDF
+        doc = fitz.open(input_path)
+        
+        total_replacements = 0
+        
+        # Procesar cada página
+        for page_num in range(len(doc)):
+            page = doc[page_num]
+            
+            # Hacer cada reemplazo
+            for old_text, new_text in replacements.items():
+                # Buscar todas las instancias del texto en la página
+                text_instances = page.search_for(old_text)
+                
+                for inst in text_instances:
+                    # Redactar (tapar) el texto viejo
+                    page.add_redact_annot(inst, fill=(255, 255, 255))  # Fondo blanco
+                    
+                    # Aplicar la redacción
+                    page.apply_redactions()
+                    
+                    # Insertar el texto nuevo en la misma posición
+                    page.insert_text(
+                        inst.tl,  # Top-left corner
+                        new_text,
+                        fontsize=inst.height * 0.8,  # Ajustar tamaño de fuente
+                        color=(0, 0, 0)  # Negro
+                    )
+                    
+                    total_replacements += 1
+                    logger.debug(f"Replaced '{old_text}' with '{new_text}' at page {page_num + 1}")
+        
+        # Guardar el PDF modificado
+        doc.save(output_path)
+        doc.close()
+        
+        logger.info(f"PDF saved with {total_replacements} replacements: {output_path}")
+        return output_path
+    
+    def replace_text_in_docx(
+        self,
+        replacements: Dict[str, str],
+        output_path: Optional[str] = None,
+        case_sensitive: bool = False
+    ) -> str:
+        """
+        Reemplazar texto en Word preservando TODOS los estilos y formatos
+        
+        Args:
+            replacements: Diccionario con {texto_original: texto_nuevo}
+            output_path: Ruta del archivo de salida
+            case_sensitive: Si es sensible a mayúsculas/minúsculas
+            
+        Returns:
+            Ruta del documento modificado
+            
+        Example:
+            optimizer.replace_text_in_docx({
+                "Desarrollador de Software": "Ingeniero de Software Senior",
+                "Python, Java": "Python, Java, Go, Kubernetes"
+            })
+        """
+        if not DOCX_AVAILABLE:
+            raise RuntimeError("python-docx not installed. Install with: pip install python-docx")
+        
+        input_path = self.cv_path
+        if not output_path:
+            base = Path(input_path)
+            output_path = str(base.parent / f"{base.stem}_modified{base.suffix}")
+        
+        logger.info(f"Replacing text in Word document: {input_path}")
+        logger.info(f"Number of replacements: {len(replacements)}")
+        
+        # Abrir el documento
+        doc = Document(input_path)
+        
+        total_replacements = 0
+        
+        # Función para reemplazar en un run manteniendo formato
+        def replace_in_run(run, old_text, new_text, case_sensitive):
+            """Reemplaza texto en un run preservando todo el formato"""
+            text = run.text
+            if case_sensitive:
+                if old_text in text:
+                    run.text = text.replace(old_text, new_text)
+                    return text.count(old_text)
+            else:
+                # Case insensitive usando regex
+                pattern = re.compile(re.escape(old_text), re.IGNORECASE)
+                matches = pattern.findall(text)
+                if matches:
+                    run.text = pattern.sub(new_text, text)
+                    return len(matches)
+            return 0
+        
+        # Reemplazar en párrafos
+        for paragraph in doc.paragraphs:
+            for old_text, new_text in replacements.items():
+                for run in paragraph.runs:
+                    count = replace_in_run(run, old_text, new_text, case_sensitive)
+                    if count > 0:
+                        total_replacements += count
+                        logger.debug(f"Replaced '{old_text}' with '{new_text}' ({count} times) in paragraph")
+        
+        # Reemplazar en tablas
+        for table in doc.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    for paragraph in cell.paragraphs:
+                        for old_text, new_text in replacements.items():
+                            for run in paragraph.runs:
+                                count = replace_in_run(run, old_text, new_text, case_sensitive)
+                                if count > 0:
+                                    total_replacements += count
+                                    logger.debug(f"Replaced '{old_text}' with '{new_text}' ({count} times) in table")
+        
+        # Reemplazar en headers y footers
+        for section in doc.sections:
+            # Header
+            header = section.header
+            for paragraph in header.paragraphs:
+                for old_text, new_text in replacements.items():
+                    for run in paragraph.runs:
+                        count = replace_in_run(run, old_text, new_text, case_sensitive)
+                        if count > 0:
+                            total_replacements += count
+            
+            # Footer
+            footer = section.footer
+            for paragraph in footer.paragraphs:
+                for old_text, new_text in replacements.items():
+                    for run in paragraph.runs:
+                        count = replace_in_run(run, old_text, new_text, case_sensitive)
+                        if count > 0:
+                            total_replacements += count
+        
+        # Guardar el documento modificado
+        doc.save(output_path)
+        
+        logger.info(f"Word document saved with {total_replacements} replacements: {output_path}")
+        return output_path
+    
+    def optimize_cv_for_job(
+        self,
+        job_title: str,
+        job_description: str,
+        output_path: Optional[str] = None
+    ) -> Tuple[str, Dict[str, str]]:
+        """
+        Optimizar CV para un trabajo específico usando reemplazo de texto
+        Detecta automáticamente si es PDF o Word y usa el método apropiado
+        
+        Args:
+            job_title: Título del trabajo objetivo
+            job_description: Descripción del trabajo
+            output_path: Ruta del archivo optimizado
+            
+        Returns:
+            Tupla de (ruta_archivo, diccionario_reemplazos)
+        """
+        if not self.cohere_client:
+            logger.warning("Cohere not available. Using basic optimization.")
+            return self._basic_optimization(job_title, job_description, output_path)
+        
+        if not self.cv_text:
+            self.load_cv()
+        
+        # Detectar tipo de archivo
+        file_ext = Path(self.cv_path).suffix.lower()
+        
+        # Usar IA para generar sugerencias de reemplazo
+        prompt = f"""
+Given this CV and job description, suggest specific text replacements to better match the job.
+Provide ONLY a JSON object with key-value pairs where key is the text to replace and value is the new text.
+Keep replacements concise and factual. Focus on rephrasing existing skills/experience, not inventing new ones.
+
+CV (excerpt):
+{self.cv_text[:1500]}
+
+Target Job: {job_title}
+Job Description (excerpt):
+{job_description[:800]}
+
+Respond with ONLY a valid JSON object like:
+{{"old phrase 1": "new phrase 1", "old phrase 2": "new phrase 2"}}
+"""
+        
+        try:
+            response = self.cohere_client.chat(
+                message=prompt,
+                temperature=0.3,
+                max_tokens=500
+            )
+            
+            # Extraer JSON de la respuesta
+            response_text = response.text.strip()
+            
+            # Buscar JSON en la respuesta
+            json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
+            if json_match:
+                replacements = json.loads(json_match.group())
+                logger.info(f"AI generated {len(replacements)} replacement suggestions")
+            else:
+                logger.warning("Could not parse AI response as JSON")
+                replacements = {}
+                
+        except Exception as e:
+            logger.error(f"AI optimization failed: {e}")
+            replacements = {}
+        
+        # Si no hay reemplazos de IA, usar básicos
+        if not replacements:
+            return self._basic_optimization(job_title, job_description, output_path)
+        
+        # Aplicar reemplazos según el tipo de archivo
+        if file_ext == '.docx':
+            output_path = self.replace_text_in_docx(replacements, output_path)
+        elif file_ext == '.pdf':
+            output_path = self.replace_text_in_pdf(replacements, output_path)
+        else:
+            raise ValueError(f"Unsupported file format: {file_ext}")
+        
+        return output_path, replacements
+    
+    def _basic_optimization(
+        self,
+        job_title: str,
+        job_description: str,
+        output_path: Optional[str] = None
+    ) -> Tuple[str, Dict[str, str]]:
+        """
+        Optimización básica sin IA (fallback)
+        """
+        # Extraer skills del job description
+        job_skills = self._extract_skills(job_description)
+        
+        # Crear reemplazos simples si el CV no menciona skills clave
+        replacements = {}
+        
+        # Ejemplo: Si el CV dice "Developer" y el job requiere título específico
+        if "developer" in self.cv_text.lower() and job_title.lower() != "developer":
+            # Buscar patrón común y sugerir reemplazo
+            pass
+        
+        logger.info("Using basic optimization (no AI)")
+        
+        if not replacements:
+            # Si no hay nada que reemplazar, solo copiar el archivo
+            input_path = Path(self.cv_path)
+            if not output_path:
+                output_path = str(input_path.parent / f"{input_path.stem}_optimized{input_path.suffix}")
+            
+            import shutil
+            shutil.copy(input_path, output_path)
+            logger.info(f"No replacements needed. CV copied to: {output_path}")
+        
+        return output_path, replacements

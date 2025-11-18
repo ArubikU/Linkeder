@@ -31,14 +31,20 @@ class DiscoveryUI:
         # Variables
         self.keywords_var = tk.StringVar()
         self.location_var = tk.StringVar(value="Peru")
-        self.experience_var = tk.StringVar(value="Cualquiera")
         self.job_type_var = tk.StringVar(value="Cualquiera")
         self.remote_var = tk.BooleanVar(value=False)
         self.hybrid_var = tk.BooleanVar(value=False)
         self.onsite_var = tk.BooleanVar(value=False)
         self.date_range_var = tk.StringVar(value="Última semana")
-        self.search_posts_var = tk.BooleanVar(value=True)
+        self.search_posts_var = tk.BooleanVar(value=False)  # Por defecto NO buscar en posts
         self.use_ai_var = tk.BooleanVar(value=True)
+        
+        # Variables para niveles de experiencia (múltiple selección)
+        self.exp_practicante_var = tk.BooleanVar(value=False)
+        self.exp_junior_var = tk.BooleanVar(value=False)
+        self.exp_semisenior_var = tk.BooleanVar(value=False)
+        self.exp_senior_var = tk.BooleanVar(value=False)
+        self.exp_lead_var = tk.BooleanVar(value=False)
         
         self._create_widgets()
         
@@ -107,20 +113,25 @@ class DiscoveryUI:
         location_entry.grid(row=row, column=0, sticky=tk.W, pady=(0, 10))
         row += 1
         
-        # Nivel de experiencia
+        # Nivel de experiencia (múltiple selección)
         ttk.Label(main_frame, text="Nivel de Experiencia:", font=("Helvetica", 10, "bold")).grid(
             row=row, column=0, sticky=tk.W, pady=(5, 5)
         )
         row += 1
         
-        experience_combo = ttk.Combobox(
-            main_frame,
-            textvariable=self.experience_var,
-            values=["Cualquiera", "Practicante", "Junior", "Semi-Senior", "Senior", "Lead/Principal"],
-            width=28,
-            state="readonly"
-        )
-        experience_combo.grid(row=row, column=0, sticky=tk.W, pady=(0, 10))
+        exp_frame = ttk.Frame(main_frame)
+        exp_frame.grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        
+        ttk.Checkbutton(exp_frame, text="Practicante", variable=self.exp_practicante_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(exp_frame, text="Junior", variable=self.exp_junior_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(exp_frame, text="Semi-Senior", variable=self.exp_semisenior_var).pack(side=tk.LEFT, padx=(0, 10))
+        row += 1
+        
+        exp_frame2 = ttk.Frame(main_frame)
+        exp_frame2.grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=(0, 10))
+        
+        ttk.Checkbutton(exp_frame2, text="Senior", variable=self.exp_senior_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(exp_frame2, text="Lead/Principal", variable=self.exp_lead_var).pack(side=tk.LEFT, padx=(0, 10))
         row += 1
         
         # Tipo de empleo
@@ -262,11 +273,24 @@ class DiscoveryUI:
         if self.onsite_var.get():
             modalities.append("onsite")
         
+        # Recopilar niveles de experiencia seleccionados
+        experience_levels = []
+        if self.exp_practicante_var.get():
+            experience_levels.append("Practicante")
+        if self.exp_junior_var.get():
+            experience_levels.append("Junior")
+        if self.exp_semisenior_var.get():
+            experience_levels.append("Semi-Senior")
+        if self.exp_senior_var.get():
+            experience_levels.append("Senior")
+        if self.exp_lead_var.get():
+            experience_levels.append("Lead/Principal")
+        
         return {
             'keywords': self.keywords_var.get().strip(),
             'preferences': self.preferences_text.get("1.0", tk.END).strip(),
             'location': self.location_var.get().strip(),
-            'experience_level': self.experience_var.get(),
+            'experience_levels': experience_levels,  # Ahora es una lista
             'job_type': self.job_type_var.get(),
             'modalities': modalities,
             'date_posted': date_posted,
@@ -309,19 +333,20 @@ class DiscoveryUI:
             )
             
         except Exception as e:
-            logger.error(f"Error en búsqueda: {e}", exc_info=True)
+            error_msg = str(e)
+            logger.error(f"Error en búsqueda: {error_msg}", exc_info=True)
             self.root.after(
                 0,
-                lambda: self.status_label.config(
-                    text=f"❌ Error en búsqueda: {str(e)}",
+                lambda msg=error_msg: self.status_label.config(
+                    text=f"❌ Error en búsqueda: {msg}",
                     foreground="red"
                 )
             )
             self.root.after(
                 0,
-                lambda: messagebox.showerror(
+                lambda msg=error_msg: messagebox.showerror(
                     "Error",
-                    f"Ocurrió un error durante la búsqueda:\n{str(e)}"
+                    f"Ocurrió un error durante la búsqueda:\n{msg}"
                 )
             )
     

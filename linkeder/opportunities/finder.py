@@ -2,6 +2,8 @@
 Opportunities discovery and recommendation module
 """
 
+import json
+import os
 from typing import List, Dict, Optional
 from datetime import datetime
 
@@ -19,6 +21,8 @@ from linkeder.cv_optimizer.optimizer import CVOptimizer
 class OpportunityFinder:
     """Service for discovering and recommending job opportunities"""
     
+    PROGRESS_FILE = "./data/search_progress.json"
+    
     def __init__(self):
         """Initialize opportunity finder"""
         self.similarity_threshold = config.get('opportunities.similarity_threshold', 0.75)
@@ -29,6 +33,71 @@ class OpportunityFinder:
         api_key = config.cohere_api_key
         if api_key:
             self.cohere_client = cohere.Client(api_key)
+    
+    def _save_progress(self, keywords: List[str], current_index: int):
+        """
+        Guardar progreso de búsqueda
+        
+        Args:
+            keywords: Lista completa de keywords
+            current_index: Índice del último keyword procesado
+        """
+        try:
+            os.makedirs(os.path.dirname(self.PROGRESS_FILE), exist_ok=True)
+            progress = {
+                'keywords': keywords,
+                'current_index': current_index,
+                'timestamp': datetime.now().isoformat()
+            }
+            with open(self.PROGRESS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(progress, f, indent=2, ensure_ascii=False)
+            logger.info(f"Progress saved: {current_index + 1}/{len(keywords)} keywords processed")
+        except Exception as e:
+            logger.warning(f"Could not save progress: {e}")
+    
+    def _load_progress(self, keywords: List[str]) -> int:
+        """
+        Cargar progreso de búsqueda guardado
+        
+        Args:
+            keywords: Lista completa de keywords actuales
+            
+        Returns:
+            Índice desde donde continuar (0 si no hay progreso o keywords diferentes)
+        """
+        try:
+            if not os.path.exists(self.PROGRESS_FILE):
+                return 0
+            
+            with open(self.PROGRESS_FILE, 'r', encoding='utf-8') as f:
+                progress = json.load(f)
+            
+            saved_keywords = progress.get('keywords', [])
+            saved_index = progress.get('current_index', -1)
+            
+            # Verificar si los keywords son los mismos
+            if saved_keywords == keywords and saved_index >= 0:
+                next_index = saved_index + 1
+                if next_index < len(keywords):
+                    logger.info(f"Resuming from keyword {next_index + 1}/{len(keywords)}: '{keywords[next_index]}'")
+                    return next_index
+                else:
+                    logger.info("All keywords already processed")
+                    return len(keywords)  # Ya terminó
+            
+            return 0
+        except Exception as e:
+            logger.warning(f"Could not load progress: {e}")
+            return 0
+    
+    def _clear_progress(self):
+        """Limpiar archivo de progreso"""
+        try:
+            if os.path.exists(self.PROGRESS_FILE):
+                os.remove(self.PROGRESS_FILE)
+                logger.info("Progress file cleared")
+        except Exception as e:
+            logger.warning(f"Could not clear progress: {e}")
             logger.info("Cohere client initialized for AI-powered discovery")
     
     async def discover_opportunities_with_ai(self, search_params: Dict) -> Dict:
@@ -55,12 +124,14 @@ class OpportunityFinder:
         keywords = search_params.get('keywords', '')
         preferences = search_params.get('preferences', '')
         location = search_params.get('location', '')
-        experience_level = search_params.get('experience_level', 'Cualquiera')
+        experience_levels = search_params.get('experience_levels', [])  # Lista de niveles
         job_type = search_params.get('job_type', 'Cualquiera')
         modalities = search_params.get('modalities', [])
         date_posted = search_params.get('date_posted')
         use_ai = search_params.get('use_ai', True)
-        search_posts = search_params.get('search_posts', True)
+        search_posts = search_params.get('search_posts', False)  # Por defecto NO buscar en posts
+        ignore_saved = search_params.get('ignore_saved', False)
+        limit_per_keyword = search_params.get('limit_per_keyword', 100)
         
         # Cargar CV para análisis contextual
         cv_text = ""
@@ -79,6 +150,19 @@ class OpportunityFinder:
         else:
             optimized_keywords = [k.strip() for k in keywords.split(',')] if keywords else []
         
+        # Determinar desde qué keyword continuar
+        if ignore_saved:
+            self._clear_progress()
+            start_index = 0
+            logger.info("Ignoring saved progress, starting from beginning")
+        else:
+            start_index = self._load_progress(optimized_keywords)
+        
+        # Si ya se procesaron todos los keywords
+        if start_index >= len(optimized_keywords):
+            logger.info("All keywords already processed. Use --ignore-saved to start over.")
+            return {'total': 0, 'opportunities': []}
+        
         # Buscar oportunidades
         client = LinkedInClient()
         session = data_store.get_session()
@@ -90,28 +174,28 @@ class OpportunityFinder:
                 total_discovered = 0
                 all_opportunities = []
                 
-                # Buscar por cada keyword
-                for keyword in optimized_keywords[:5]:  # Limitar a 5 keywords principales
+                # Buscar por cada keyword desde el índice guardado
+                for idx, keyword in enumerate(optimized_keywords[start_index:10], start=start_index):
                     keyword = keyword.strip()
                     if not keyword:
                         continue
                     
-                    logger.info(f"Searching for: {keyword}")
+                    logger.info(f"Searching for: {keyword} ({idx + 1}/{min(len(optimized_keywords), 10)})")
                     
                     # Construir filtros de búsqueda
                     search_filters = {
                         'location': location,
                         'date_posted': date_posted,
-                        'experience_level': experience_level if experience_level != 'Cualquiera' else None,
+                        'experience_levels': experience_levels if experience_levels else None,
                         'job_type': job_type if job_type != 'Cualquiera' else None,
                         'remote': 'remote' in modalities if modalities else None,
                     }
                     
-                    # Buscar ofertas formales de trabajo
+                    # Buscar ofertas formales de trabajo con límite customizable
                     jobs = await client.search_jobs(
                         keyword, 
                         filters=search_filters,
-                        limit=20
+                        limit=limit_per_keyword
                     )
                     
                     for job_data in jobs:
@@ -145,36 +229,56 @@ class OpportunityFinder:
                                 url=job_data.get('url', ''),
                                 similarity_score=similarity_score
                             )
-                            session.add(opportunity)
-                            total_discovered += 1
-                            all_opportunities.append({
-                                'title': opportunity.title,
-                                'company': opportunity.company,
-                                'location': opportunity.location,
-                                'score': round(similarity_score * 100, 2)
-                            })
+                            try:
+                                session.add(opportunity)
+                                session.flush()  # Detectar duplicados inmediatamente
+                                total_discovered += 1
+                                all_opportunities.append({
+                                    'title': opportunity.title,
+                                    'company': opportunity.company,
+                                    'location': opportunity.location,
+                                    'score': round(similarity_score * 100, 2)
+                                })
+                            except Exception as e:
+                                session.rollback()
+                                logger.warning(f"Duplicate job {job_id}, skipping: {e}")
+                                continue
                     
-                    # Buscar en publicaciones/posts si está habilitado
-                    if search_posts:
-                        logger.info(f"Searching posts for: {keyword}")
-                        posts = await client.search_posts(keyword, limit=10)
+                    # Guardar progreso después de procesar cada keyword
+                    self._save_progress(optimized_keywords, idx)
+                
+                # Buscar en publicaciones/posts de forma inteligente (al final, no por cada keyword)
+                if search_posts and total_discovered < 50:  # Solo si no hemos encontrado suficientes ofertas
+                    logger.info("Searching posts with intelligent keyword combination...")
+                    
+                    # Combinar keywords más relevantes para búsqueda de posts
+                    post_search_queries = self._build_post_search_queries(
+                        optimized_keywords, 
+                        preferences, 
+                        experience_levels
+                    )
+                    
+                    # Usar búsqueda inteligente con todas las queries a la vez
+                    logger.info(f"Executing smart search with {len(post_search_queries)} optimized queries")
+                    posts = await client.search_posts_smart(post_search_queries, limit=30)
+                    
+                    logger.info(f"Found {len(posts)} unique posts to analyze")
+                    for post_data in posts:
+                        post_id = post_data.get('post_id', '')
                         
-                        for post_data in posts:
-                            post_id = post_data.get('post_id', '')
+                        # Verificar si el post menciona oportunidades
+                        if self._is_job_related_post(post_data.get('text', '')):
+                            existing_opp = session.query(Opportunity).filter_by(job_id=post_id).first()
                             
-                            # Verificar si el post menciona oportunidades
-                            if self._is_job_related_post(post_data.get('text', '')):
-                                existing_opp = session.query(Opportunity).filter_by(job_id=post_id).first()
-                                
-                                if not existing_opp and post_id:
-                                    similarity_score = 0.0
-                                    if use_ai and self.cohere_client and cv_text:
-                                        similarity_score = await self._ai_match_score(
-                                            post_data,
-                                            cv_text,
-                                            keywords,
-                                            preferences
-                                        )
+                            if not existing_opp and post_id:
+                                similarity_score = 0.0
+                                if use_ai and self.cohere_client and cv_text:
+                                    similarity_score = await self._ai_match_score(
+                                        post_data,
+                                        cv_text,
+                                        keywords,
+                                        preferences
+                                    )
                                     
                                     opportunity = Opportunity(
                                         job_id=post_id,
@@ -185,18 +289,29 @@ class OpportunityFinder:
                                         url=post_data.get('url', ''),
                                         similarity_score=similarity_score
                                     )
-                                    session.add(opportunity)
-                                    total_discovered += 1
-                                    all_opportunities.append({
-                                        'title': opportunity.title,
-                                        'company': opportunity.company,
-                                        'location': opportunity.location,
-                                        'score': round(similarity_score * 100, 2),
-                                        'type': 'post'
-                                    })
+                                    try:
+                                        session.add(opportunity)
+                                        session.flush()  # Detectar duplicados inmediatamente
+                                        total_discovered += 1
+                                        all_opportunities.append({
+                                            'title': opportunity.title,
+                                            'company': opportunity.company,
+                                            'location': opportunity.location,
+                                            'score': round(similarity_score * 100, 2),
+                                            'type': 'post'
+                                        })
+                                    except Exception as e:
+                                        session.rollback()
+                                        logger.warning(f"Duplicate post {post_id}, skipping: {e}")
+                                        continue
                 
                 session.commit()
                 logger.info(f"Discovered {total_discovered} new opportunities")
+                
+                # Limpiar progreso si se completaron todos los keywords
+                if start_index + len(optimized_keywords[start_index:10]) >= min(len(optimized_keywords), 10):
+                    self._clear_progress()
+                    logger.info("All keywords processed - progress cleared")
                 
                 # Ordenar por score
                 all_opportunities.sort(key=lambda x: x['score'], reverse=True)
@@ -225,11 +340,15 @@ class OpportunityFinder:
         Returns:
             Lista de keywords optimizados
         """
+        # Primero extraer keywords del CV usando TF-IDF
+        cv_keywords = self._extract_keywords_from_cv(cv_text)
+        logger.info(f"Extracted {len(cv_keywords)} keywords from CV: {cv_keywords[:5]}")
+        
         try:
             
-            # Crear prompt para Cohere
-            prompt = f"""
-Basado en el siguiente CV y las preferencias del usuario, genera una lista de 5-8 keywords/términos de búsqueda
+            # Crear prompt para Cohere Chat API
+            user_message = f"""
+Basado en el siguiente CV y las preferencias del usuario, genera una lista completa de 12-15 keywords/términos de búsqueda
 optimizados para encontrar las mejores oportunidades laborales en LinkedIn.
 
 CV (extracto):
@@ -239,35 +358,71 @@ Keywords base del usuario: {base_keywords}
 
 Preferencias del usuario: {preferences}
 
-Genera keywords específicos, relevantes y variados que capturen:
-1. Tecnologías y habilidades principales del CV
-2. Roles y posiciones que encajan con el perfil
-3. Preferencias mencionadas por el usuario
+Genera keywords ESPECÍFICOS, VARIADOS y COMPLETOS que incluyan:
+1. Tecnologías y lenguajes de programación mencionados en el CV (Python, JavaScript, React, Node.js, etc.)
+2. Frameworks y herramientas técnicas (Django, Flask, Docker, Kubernetes, AWS, etc.)
+3. Roles y títulos de trabajo relacionados (Developer, Engineer, Architect, Full Stack, Backend, Frontend, etc.)
+4. Niveles de experiencia si corresponde (Junior, Senior, Lead, etc.)
+5. Áreas de especialización (Machine Learning, Data Science, DevOps, Cloud, etc.)
+6. Metodologías y prácticas (Agile, Scrum, CI/CD, etc.)
+7. Preferencias específicas del usuario
+8. Variaciones de términos en español e inglés cuando sea relevante
 
-Devuelve solo la lista de keywords separados por comas, sin explicaciones adicionales.
+IMPORTANTE: Genera entre 12-15 keywords para maximizar cobertura de búsqueda.
+Devuelve SOLO la lista de keywords separados por comas, sin numeración ni explicaciones.
+Ejemplo: Python Developer, React, Machine Learning, Senior Engineer, Data Science, AWS, Docker, Full Stack, DevOps, Node.js, Backend, API Development, Microservices
 """
             
-            response = self.cohere_client.generate(
-                prompt=prompt,
-                max_tokens=150,
-                temperature=0.7
+            response = self.cohere_client.chat(
+                message=user_message,
+                model="command-a-03-2025",
+                temperature=0.7,
+                max_tokens=200
             )
             
-            # Parsear respuesta
-            keywords_text = response.generations[0].text.strip()
-            keywords = [k.strip() for k in keywords_text.split(',')]
+            # Parsear respuesta del Chat API
+            keywords_text = response.text.strip()
             
-            # Combinar con keywords base
+            # Limpiar el texto de posibles prefijos o sufijos
+            keywords_text = keywords_text.replace('Keywords:', '').replace('Lista:', '').strip()
+            
+            # Extraer keywords separados por comas
+            keywords = [k.strip() for k in keywords_text.split(',') if k.strip()]
+            
+            # Combinar keywords de múltiples fuentes
+            all_keywords = []
+            
+            # 1. Keywords del usuario
             if base_keywords:
-                base_list = [k.strip() for k in base_keywords.split(',')]
-                keywords = list(set(base_list + keywords))
+                base_list = [k.strip() for k in base_keywords.split(',') if k.strip()]
+                all_keywords.extend(base_list)
             
-            return keywords[:8]  # Limitar a 8
+            # 2. Keywords generados por IA
+            all_keywords.extend(keywords)
+            
+            # 3. Keywords extraídos del CV (los más relevantes)
+            all_keywords.extend(cv_keywords[:5])
+            
+            # Eliminar duplicados manteniendo el orden
+            seen = set()
+            unique_keywords = []
+            for kw in all_keywords:
+                kw_lower = kw.lower()
+                if kw_lower not in seen and len(kw) > 2:
+                    seen.add(kw_lower)
+                    unique_keywords.append(kw)
+            
+            logger.info(f"Combined keywords from CV, user input and AI: {unique_keywords[:10]}")
+            return unique_keywords[:15]  # Limitar a 15 para búsquedas más profundas
             
         except Exception as e:
             logger.warning(f"Failed to generate AI keywords: {e}")
-            # Fallback a keywords base
-            return [k.strip() for k in base_keywords.split(',')] if base_keywords else []
+            # Fallback: combinar keywords base + CV keywords
+            fallback_keywords = []
+            if base_keywords:
+                fallback_keywords.extend([k.strip() for k in base_keywords.split(',') if k.strip()])
+            fallback_keywords.extend(cv_keywords[:8])
+            return list(set(fallback_keywords))[:15]
     
     async def _ai_match_score(self, job_data: Dict, cv_text: str, keywords: str, preferences: str) -> float:
         """
@@ -286,8 +441,8 @@ Devuelve solo la lista de keywords separados por comas, sin explicaciones adicio
             
             job_text = f"{job_data.get('title', '')} {job_data.get('company', '')} {job_data.get('description', '')}"
             
-            # Usar Cohere para análisis de similitud
-            prompt = f"""
+            # Usar Cohere Chat API para análisis de similitud
+            user_message = f"""
 Analiza qué tan bien coincide este trabajo con el perfil del candidato.
 
 CV del candidato (extracto):
@@ -302,18 +457,22 @@ Empresa: {job_data.get('company', '')}
 Descripción: {job_data.get('description', '')[:500]}
 
 En una escala de 0 a 100, ¿qué tan bien coincide esta oferta con el candidato?
-Responde solo con un número del 0 al 100.
+Responde SOLO con un número del 0 al 100, sin texto adicional.
 """
             
-            response = self.cohere_client.generate(
-                prompt=prompt,
-                max_tokens=10,
-                temperature=0.3
+            response = self.cohere_client.chat(
+                message=user_message,
+                model="command-a-03-2025",
+                temperature=0.3,
+                max_tokens=20
             )
             
-            # Extraer score
-            score_text = response.generations[0].text.strip()
-            score = float(''.join(filter(str.isdigit, score_text)))
+            # Extraer score del texto de respuesta
+            score_text = response.text.strip()
+            # Extraer el primer número encontrado
+            import re
+            score_match = re.search(r'\d+', score_text)
+            score = float(score_match.group()) if score_match else 50.0
             
             return min(score / 100.0, 1.0)  # Normalizar a 0-1
             
@@ -419,18 +578,19 @@ Responde solo con un número del 0 al 100.
             titles = [app.title for app in applications[:5]]
             return titles
     
-    def get_recommendations(self, cv_text: str) -> List[Dict]:
+    def get_recommendations(self, cv_text: str = None) -> List[Dict]:
         """
         Get recommended opportunities based on CV
         
         Args:
-            cv_text: CV text content
+            cv_text: CV text content (optional, uses stored scores if not provided)
             
         Returns:
             List of recommended opportunities with scores
         """
         session = data_store.get_session()
         try:
+            # Obtener todas las oportunidades no aplicadas
             opportunities = session.query(Opportunity).filter_by(
                 is_applied=False
             ).all()
@@ -439,13 +599,22 @@ Responde solo con un número del 0 al 100.
                 logger.warning("No opportunities available")
                 return []
             
-            # Calculate similarity scores
+            # Si ya tienen similarity_score calculado (por IA), usarlo
             recommendations = []
             for opp in opportunities:
-                job_text = f"{opp.title} {opp.description or ''}"
-                score = self._calculate_similarity(cv_text, job_text)
+                # Si tiene score guardado, usarlo directamente
+                if opp.similarity_score and opp.similarity_score > 0:
+                    score = opp.similarity_score
+                elif cv_text:
+                    # Calcular similarity solo si se proporciona CV y no hay score
+                    job_text = f"{opp.title} {opp.description or ''}"
+                    score = self._calculate_similarity(cv_text, job_text)
+                    opp.similarity_score = score
+                else:
+                    # Sin score ni CV, usar score neutral
+                    score = 0.5
                 
-                if score >= self.similarity_threshold:
+                if score >= self.similarity_threshold or opp.similarity_score > 0:
                     recommendations.append({
                         'id': opp.id,
                         'title': opp.title,
@@ -454,9 +623,6 @@ Responde solo con un número del 0 al 100.
                         'url': opp.url,
                         'similarity_score': round(score * 100, 2)
                     })
-                    
-                    # Update score in database
-                    opp.similarity_score = score
             
             session.commit()
             
@@ -490,6 +656,158 @@ Responde solo con un número del 0 al 100.
             return similarity
         except:
             return 0.0
+    
+    def _build_post_search_queries(self, keywords: List[str], preferences: str, experience_levels: List[str]) -> List[str]:
+        """
+        Construir queries de búsqueda inteligentes para posts combinando keywords
+        
+        Args:
+            keywords: Lista de keywords
+            preferences: Preferencias del usuario
+            experience_levels: Niveles de experiencia buscados
+            
+        Returns:
+            Lista de queries optimizados para buscar en posts
+        """
+        queries = []
+        
+        # 1. Combinar tecnologías principales con palabras de oportunidad laboral
+        job_terms = ['hiring', 'contratando', 'buscamos', 'vacante', 'oportunidad', 'job opening']
+        tech_keywords = [k for k in keywords[:5] if any(tech in k.lower() for tech in 
+            ['python', 'java', 'react', 'node', 'developer', 'engineer', 'data', 'machine learning'])]
+        
+        for tech in tech_keywords[:3]:
+            for term in job_terms[:2]:
+                queries.append(f"{tech} {term}")
+        
+        # 2. Combinar nivel de experiencia con términos de trabajo
+        if experience_levels:
+            for level in experience_levels[:2]:
+                queries.append(f"{level} developer hiring")
+                queries.append(f"{level} engineer opportunity")
+        
+        # 3. Keywords directos más relevantes con filtro de empleo
+        for kw in keywords[:3]:
+            queries.append(f"{kw} #hiring")
+            queries.append(f"{kw} job")
+        
+        # 4. Si hay preferencias específicas, usarlas
+        if preferences and len(preferences) > 20:
+            # Extraer primeras palabras clave de preferencias
+            pref_words = preferences.lower().split()[:50]
+            if 'startup' in pref_words or 'innovadora' in pref_words:
+                queries.append("startup hiring engineer")
+            if 'remoto' in pref_words or 'remote' in pref_words:
+                queries.append("remote developer opportunity")
+        
+        # Limitar y deduplicar
+        unique_queries = []
+        seen = set()
+        for q in queries:
+            q_lower = q.lower()
+            if q_lower not in seen and len(q) > 5:
+                seen.add(q_lower)
+                unique_queries.append(q)
+        
+        logger.info(f"Built {len(unique_queries[:8])} intelligent post search queries")
+        return unique_queries[:8]  # Top 8 queries más relevantes
+    
+    def _extract_keywords_from_cv(self, cv_text: str) -> List[str]:
+        """
+        Extraer keywords técnicos del CV usando procesamiento de texto
+        
+        Args:
+            cv_text: Texto del CV
+            
+        Returns:
+            Lista de keywords relevantes extraídos del CV
+        """
+        if not cv_text or len(cv_text) < 50:
+            return []
+        
+        try:
+            # Lista de tecnologías y términos técnicos comunes
+            tech_terms = {
+                # Lenguajes
+                'python', 'javascript', 'typescript', 'java', 'c++', 'c#', 'go', 'rust', 'ruby', 'php',
+                'kotlin', 'swift', 'scala', 'r', 'matlab', 'sql', 'html', 'css',
+                # Frameworks web
+                'react', 'angular', 'vue', 'django', 'flask', 'fastapi', 'node.js', 'express',
+                'spring', 'laravel', 'rails', 'asp.net', 'next.js', 'nuxt', 'svelte',
+                # Mobile
+                'react native', 'flutter', 'android', 'ios', 'xamarin',
+                # Data & ML
+                'pandas', 'numpy', 'scikit-learn', 'tensorflow', 'pytorch', 'keras',
+                'machine learning', 'deep learning', 'data science', 'artificial intelligence',
+                'nlp', 'computer vision', 'neural networks',
+                # DevOps & Cloud
+                'docker', 'kubernetes', 'aws', 'azure', 'gcp', 'terraform', 'ansible',
+                'jenkins', 'gitlab', 'github actions', 'ci/cd', 'devops',
+                # Bases de datos
+                'postgresql', 'mysql', 'mongodb', 'redis', 'elasticsearch', 'cassandra',
+                'dynamodb', 'oracle', 'sql server',
+                # Otros
+                'microservices', 'api', 'rest', 'graphql', 'websocket', 'grpc',
+                'agile', 'scrum', 'kanban', 'jira', 'git', 'linux', 'bash'
+            }
+            
+            cv_lower = cv_text.lower()
+            found_keywords = []
+            
+            # Buscar términos técnicos en el CV
+            for term in tech_terms:
+                if term in cv_lower:
+                    # Capitalizar apropiadamente
+                    if term in ['python', 'java', 'typescript', 'javascript']:
+                        found_keywords.append(term.capitalize())
+                    elif term in ['aws', 'gcp', 'sql', 'api', 'rest', 'ci/cd', 'nlp']:
+                        found_keywords.append(term.upper())
+                    elif ' ' in term:
+                        found_keywords.append(term.title())
+                    else:
+                        found_keywords.append(term)
+            
+            # Usar TF-IDF para encontrar términos importantes adicionales
+            try:
+                from sklearn.feature_extraction.text import TfidfVectorizer
+                
+                # Configurar vectorizador para extraer bigramas y trigramas técnicos
+                vectorizer = TfidfVectorizer(
+                    max_features=20,
+                    stop_words='english',
+                    ngram_range=(1, 2),  # Unigramas y bigramas
+                    min_df=1
+                )
+                
+                tfidf_matrix = vectorizer.fit_transform([cv_text])
+                feature_names = vectorizer.get_feature_names_out()
+                
+                # Obtener los términos con mayor TF-IDF
+                tfidf_scores = tfidf_matrix.toarray()[0]
+                top_indices = tfidf_scores.argsort()[-10:][::-1]
+                
+                for idx in top_indices:
+                    term = str(feature_names[idx])
+                    # Filtrar términos muy cortos o genéricos
+                    if len(term) > 2 and term not in ['experience', 'work', 'project', 'team', 'developed']:
+                        found_keywords.append(term.title())
+                        
+            except Exception as e:
+                logger.debug(f"TF-IDF extraction skipped: {e}")
+            
+            # Eliminar duplicados
+            unique_keywords = []
+            seen = set()
+            for kw in found_keywords:
+                if kw.lower() not in seen:
+                    seen.add(kw.lower())
+                    unique_keywords.append(kw)
+            
+            return unique_keywords[:20]  # Top 20 keywords del CV
+            
+        except Exception as e:
+            logger.warning(f"Failed to extract keywords from CV: {e}")
+            return []
     
     def _is_job_related_post(self, post_text: str) -> bool:
         """
